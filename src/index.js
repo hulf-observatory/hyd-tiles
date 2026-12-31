@@ -1,4 +1,5 @@
-// hyd-tiles: serves map tiles from PMTiles files kept in GitHub Releases.
+// hyd-tiles: serves map tiles from PMTiles files kept on Source Cooperative (releases from
+// 2026-12-31 on, /c/ addresses) or in GitHub Releases (earlier releases, /r/ addresses).
 //
 // Browsers cannot read GitHub Release files directly (no CORS header), so this
 // Worker sits in between: it reads only the bytes a tile needs, caches the tile
@@ -10,8 +11,11 @@
 //   GET /r/<release>/<file>.json                 TileJSON for that file
 //   GET /r/<release>/<file>/{z}/{x}/{y}.<ext>    one tile (ext: pbf, webp, png, jpg, avif)
 //
+//   GET /c/<product>/<release>/<file>...         the same three, for a file on Source Cooperative:
+//                                                <COOP_BASE>/<product>/<release>/raster/<file>.pmtiles
+//
 // <release> is the Release tag (e.g. 2026-10-15), <file> the asset name without
-// ".pmtiles". Only files of the configured GitHub repo are reachable.
+// ".pmtiles". Only files of the configured GitHub repo and Source Cooperative account are reachable.
 
 import { PMTiles, SharedPromiseCache, TileType } from 'pmtiles';
 
@@ -139,8 +143,18 @@ function text(body, status = 200, extra = {}) {
   return new Response(body, { status, headers: { 'Content-Type': 'text/plain; charset=utf-8', ...CORS, ...extra } });
 }
 
+// A release is kept as its tag for GitHub ("2026-10-07") or as "c:<product>:<tag>" for Source Cooperative.
 function assetUrl(env, release, file) {
+  if (release.startsWith('c:')) {
+    const [, product, tag] = release.split(':');
+    return `${env.COOP_BASE}/${product}/${tag}/raster/${file}.pmtiles`;
+  }
   return `https://github.com/${env.GITHUB_REPO}/releases/download/${release}/${file}.pmtiles`;
+}
+
+// The address path that leads to a release: /r/<tag> or /c/<product>/<tag>.
+function pathPrefix(release) {
+  return release.startsWith('c:') ? '/c/' + release.split(':').slice(1).join('/') : '/r/' + release;
 }
 
 // Open <id>.pmtiles, or fall back to <id>.mosaic.json when the single file is absent.
@@ -199,7 +213,7 @@ async function tileJSON(env, release, file, origin) {
     attribution: meta.attribution,
     version: meta.version,
     scheme: 'xyz',
-    tiles: [`${origin}/r/${release}/${file}/{z}/{x}/{y}.${ext}`],
+    tiles: [`${origin}${pathPrefix(release)}/${file}/{z}/{x}/{y}.${ext}`],
     vector_layers: meta.vector_layers,
     minzoom: h.minZoom,
     maxzoom: h.maxZoom,
@@ -237,28 +251,37 @@ export default {
         `hyd-tiles: map tiles from PMTiles files in github.com/${env.GITHUB_REPO} releases\n\n` +
           `  /r/<release>/<file>.pmtiles          download (redirect to GitHub)\n` +
           `  /r/<release>/<file>.json             TileJSON\n` +
-          `  /r/<release>/<file>/{z}/{x}/{y}.ext  tile\n`,
+          `  /r/<release>/<file>/{z}/{x}/{y}.ext  tile\n\n` +
+          `  /c/<product>/<release>/...           the same, for files on Source Cooperative\n`,
       );
     }
-    if (parts[0] !== 'r' || parts.length < 3) return text('not found', 404);
-
-    const release = parts[1];
-    if (!NAME.test(release)) return text('bad release name', 400);
+    let release;
+    if (parts[0] === 'r' && parts.length >= 3) {
+      if (!NAME.test(parts[1])) return text('bad release name', 400);
+      release = parts[1];
+      parts.splice(0, 2);
+    } else if (parts[0] === 'c' && parts.length >= 4) {
+      if (!NAME.test(parts[1]) || !NAME.test(parts[2])) return text('bad release name', 400);
+      release = `c:${parts[1]}:${parts[2]}`;
+      parts.splice(0, 3);
+    } else return text('not found', 404);
+    // parts is now [<file>.pmtiles] | [<file>.json] | [<file>, z, x, y.ext]
 
     // Whole file: hand over to GitHub. A layer split into a mosaic has no single file,
     // so send those to the release page, which lists the parts.
-    if (parts.length === 3 && parts[2].endsWith('.pmtiles')) {
-      const file = parts[2].slice(0, -'.pmtiles'.length);
+    if (parts.length === 1 && parts[0].endsWith('.pmtiles')) {
+      const file = parts[0].slice(0, -'.pmtiles'.length);
       if (!NAME.test(file)) return text('bad file name', 400);
       const head = await fetch(assetUrl(env, release, file), { method: 'HEAD', redirect: 'follow' });
       if (head.ok) return Response.redirect(assetUrl(env, release, file), 302);
+      if (release.startsWith('c:')) return text('no such release or file', 404);
       return Response.redirect(`https://github.com/${env.GITHUB_REPO}/releases/tag/${release}`, 302);
     }
 
     try {
       // TileJSON
-      if (parts.length === 3 && parts[2].endsWith('.json')) {
-        const file = parts[2].slice(0, -'.json'.length);
+      if (parts.length === 1 && parts[0].endsWith('.json')) {
+        const file = parts[0].slice(0, -'.json'.length);
         if (!NAME.test(file)) return text('bad file name', 400);
         const body = JSON.stringify(await withRetry(env, release, file, () => tileJSON(env, release, file, url.origin)));
         return new Response(body, {
@@ -267,11 +290,11 @@ export default {
       }
 
       // Tile
-      if (parts.length === 6) {
-        const file = parts[2];
-        const z = Number(parts[3]);
-        const x = Number(parts[4]);
-        const m = /^(\d+)\.([a-z0-9]+)$/.exec(parts[5]);
+      if (parts.length === 4) {
+        const file = parts[0];
+        const z = Number(parts[1]);
+        const x = Number(parts[2]);
+        const m = /^(\d+)\.([a-z0-9]+)$/.exec(parts[3]);
         if (!NAME.test(file) || !Number.isInteger(z) || !Number.isInteger(x) || !m) return text('bad tile path', 400);
         const y = Number(m[1]);
 

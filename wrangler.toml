@@ -5,6 +5,7 @@ workers_dev = true
 
 [vars]
 GITHUB_REPO = "hulf-observatory/data"
+COOP_BASE = "https://data.source.coop/hyderabad-urban-observatory"
 
 [observability]
 enabled = true
